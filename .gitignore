@@ -1,0 +1,13 @@
+.venv*/
+__pycache__/
+.pytest_cache/
+.env
+table_tennis/var/
+*.sqlite*
+*.ttclip
+*.mov
+*.MOV
+*.mp4
+*.avi
+*.webm
+!demo/synthetic-ball.webm

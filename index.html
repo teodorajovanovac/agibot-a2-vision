@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="sr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BallNet praćenje</title>
+<style>
+  :root { --bg:#111418; --panel:#1b2027; --fg:#e8eaed; --muted:#9aa3ad; --ok:#28dc28; --pred:#dcdc28; --accent:#ff7a1a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.4 system-ui, sans-serif; }
+  main { max-width:1100px; margin:0 auto; padding:16px; }
+  h1 { font-size:20px; margin:0 0 12px; }
+  .bar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; background:var(--panel); padding:12px; border-radius:8px; }
+  button { background:var(--accent); color:#111; border:0; padding:8px 16px; border-radius:6px; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  progress { flex:1; min-width:120px; height:10px; }
+  #status { color:var(--muted); width:100%; }
+  .stage { position:relative; margin-top:12px; background:#000; border-radius:8px; overflow:hidden; }
+  video { display:block; width:100%; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+  .legend { color:var(--muted); margin-top:8px; font-size:13px; }
+  .dot { display:inline-block; width:10px; height:10px; border-radius:50%; margin:0 4px 0 12px; vertical-align:middle; }
+</style>
+</head>
+<body>
+<main>
+  <h1>BallNet — praćenje ping-pong loptice</h1>
+  <div class="bar">
+    <input type="file" id="file" accept="video/*" aria-label="Video za analizu">
+    <label><input type="checkbox" id="darker"> loptica tamnija od pozadine</label>
+    <button id="go" disabled>Prati lopticu</button>
+    <progress id="prog" value="0" max="1" hidden></progress>
+    <div id="status" role="status">Izaberi video.</div>
+  </div>
+  <div class="stage">
+    <video id="video" controls muted playsinline></video>
+    <canvas id="overlay" aria-hidden="true"></canvas>
+  </div>
+  <div class="legend"><span class="dot" style="background:var(--ok)"></span>viđena (BallNet)<span class="dot" style="background:var(--pred)"></span>predviđena (MHT)</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = $("overlay"), ctx = canvas.getContext("2d");
+let points = [], meta = null, videoUrl = null;
+
+$("file").onchange = () => {
+  const f = $("file").files[0];
+  points = []; meta = null; draw();
+  if (videoUrl) URL.revokeObjectURL(videoUrl);
+  videoUrl = f ? URL.createObjectURL(f) : null;
+  $("go").disabled = !f;
+  if (!f) {
+    video.removeAttribute("src");
+    video.load();
+    $("status").textContent = "Izaberi video.";
+    return;
+  }
+  video.src = videoUrl;
+  $("status").textContent = `${f.name} (${(f.size / 1e6).toFixed(1)} MB) — klikni "Prati lopticu".`;
+};
+
+$("go").onclick = async () => {
+  const f = $("file").files[0];
+  $("go").disabled = true; $("prog").hidden = false; $("prog").value = 0;
+  $("file").disabled = true;
+  $("status").textContent = "Šaljem i obrađujem…";
+  try {
+    const res = await fetch("/track" + ($("darker").checked ? "?darker=1" : ""), { method: "POST", body: f });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const reader = res.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const msg = JSON.parse(buf.slice(0, nl)); buf = buf.slice(nl + 1);
+        if (msg.error) throw new Error(msg.error);
+        if (msg.progress) {
+          $("prog").value = msg.total ? msg.progress / msg.total : 0;
+          $("status").textContent = `Kadar ${msg.progress}${msg.total ? " / " + msg.total : ""}…`;
+        }
+        if (msg.done) {
+          points = msg.points; meta = msg;
+          $("prog").value = 1;
+          $("status").textContent = `Gotovo: ${msg.frames} kadrova, loptica viđena u ${msg.observed}, predviđena u ${msg.predicted}.`;
+          video.currentTime = 0; video.play().catch(() => {});
+        }
+      }
+    }
+  } catch (e) {
+    $("status").textContent = "Greška: " + e.message;
+  } finally {
+    $("file").disabled = false;
+    $("go").disabled = false;
+  }
+};
+
+// Tačke su u pikselima originalnog kadra; canvas ima istu rezoluciju, CSS ga rasteže kao video.
+function draw() {
+  const w = meta?.width || video.videoWidth, h = meta?.height || video.videoHeight;
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w || 1; canvas.height = h || 1; }
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!points.length) return;
+  const now = video.currentTime, trail = 0.4, r = Math.max(4, w / 120);
+  // ponytail: linearno skeniranje svih tačaka po kadru; binarna pretraga ako video ima >100k tačaka
+  const recent = points.filter(p => p.t <= now + 0.001 && p.t > now - trail);
+  ctx.lineWidth = Math.max(2, w / 400);
+  ctx.strokeStyle = "rgba(255,122,26,.7)";
+  ctx.beginPath();
+  recent.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+  ctx.stroke();
+  const last = recent[recent.length - 1];
+  if (last && now - last.t < 0.05) {
+    ctx.strokeStyle = last.kind === "observed" ? "#28dc28" : "#dcdc28";
+    ctx.lineWidth = Math.max(2, w / 300);
+    ctx.beginPath(); ctx.arc(last.x, last.y, r * 2, 0, Math.PI * 2); ctx.stroke();
+  }
+}
+
+(function loop() { draw(); requestAnimationFrame(loop); })();
+</script>
+</body>
+</html>
